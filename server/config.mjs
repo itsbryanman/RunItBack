@@ -8,7 +8,8 @@ export const config = Object.freeze({
   mediaDir: resolve(process.env.MEDIA_DIR || "runtime/media"),
   maxBodyBytes: 16 * 1024,
   trustProxy: ["1","true","yes"].includes(String(process.env.TRUST_PROXY || "").toLowerCase()),
-  rateLimitPerMinute: Number(process.env.RATE_LIMIT_PER_MINUTE || 30)
+  rateLimitPerMinute: Number(process.env.RATE_LIMIT_PER_MINUTE || 30),
+  globalRateLimitPerMinute: Number(process.env.GLOBAL_RATE_LIMIT_PER_MINUTE || 600)
 });
 
 function normalizeBase(value) {

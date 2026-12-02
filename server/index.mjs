@@ -30,24 +30,31 @@ function clientAddress(req) {
   return peer || "local";
 }
 
-// One IPv6 holder controls a whole /64, so treat it as one client.
-function rateKey(address) {
-  if (isIP(address)!==6) return address;
+function ipv6Groups(address) {
   const [head,tail=""] = address.split("::"), left=head?head.split(":"):[], right=tail?tail.split(":"):[];
-  const groups=[...left,...Array(Math.max(0,8-left.length-right.length)).fill("0"),...right];
-  return `${groups.slice(0,4).map(g=>parseInt(g||"0",16).toString(16)).join(":")}::/64`;
+  return [...left,...Array(Math.max(0,8-left.length-right.length)).fill("0"),...right].map(g=>parseInt(g||"0",16).toString(16));
 }
 
-let bucketMinute = 0;
+// One IPv6 holder controls at least a /64, and often a /48: limit both.
+function rateKeys(address) {
+  if (isIP(address)!==6) return [address];
+  const groups=ipv6Groups(address);
+  return [`${groups.slice(0,4).join(":")}::/64`, `${groups.slice(0,3).join(":")}::/48`];
+}
+
+// Accepted submissions per minute: per client, per IPv6 /48, and for the whole service.
+// The global ceiling also bounds the bucket table and the media queue, so nothing is ever evicted.
+let bucketMinute = 0, globalCount = 0;
 function rateAllowed(req) {
-  const key = createHash("sha256").update(rateKey(clientAddress(req))).digest("hex").slice(0,16);
   const minute = Math.floor(Date.now()/60000);
-  if (minute !== bucketMinute) { rateBuckets.clear(); bucketMinute = minute; }
-  // When full, drop the oldest entry rather than refusing every new client.
-  if (!rateBuckets.has(key) && rateBuckets.size >= 50000) rateBuckets.delete(rateBuckets.keys().next().value);
-  const prior = rateBuckets.get(key);
-  const bucket = prior?.minute === minute ? prior : { minute, count:0 }; bucket.count++; rateBuckets.set(key,bucket);
-  return bucket.count <= config.rateLimitPerMinute;
+  if (minute !== bucketMinute) { rateBuckets.clear(); bucketMinute = minute; globalCount = 0; }
+  const keys = rateKeys(clientAddress(req)).map((value,i)=>createHash("sha256").update(value).digest("hex").slice(0,16)+(i?":48":""));
+  const limits = keys.map((key,i)=>i ? config.rateLimitPerMinute*4 : config.rateLimitPerMinute);
+  if (globalCount >= config.globalRateLimitPerMinute) return false;
+  if (keys.some((key,i)=>(rateBuckets.get(key)||0) >= limits[i])) return false;
+  for (const key of keys) rateBuckets.set(key,(rateBuckets.get(key)||0)+1);
+  globalCount++;
+  return true;
 }
 
 async function bodyJson(req) {
