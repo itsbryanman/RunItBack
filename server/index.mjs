@@ -19,9 +19,19 @@ function cleanPath(path) { return path.replace(/\/+$/, "") || "/"; }
 function localPath(url) { const pathname = new URL(url, "http://local").pathname; return pathname.startsWith(config.basePath) ? `/${pathname.slice(config.basePath.length)}` : null; }
 function absolute(path) { return `${config.publicOrigin}${config.basePath}${path.replace(/^\//,"")}`; }
 
+// Only trust X-Forwarded-For behind a configured proxy, and then only the last hop it appended.
+function clientAddress(req) {
+  if (config.trustProxy) { const hops=String(req.headers["x-forwarded-for"]||"").split(",").map(v=>v.trim()).filter(Boolean); if (hops.length) return hops.at(-1); }
+  return req.socket.remoteAddress || "local";
+}
+
+let bucketMinute = 0;
 function rateAllowed(req) {
-  const key = createHash("sha256").update(String(req.headers["x-forwarded-for"] || req.socket.remoteAddress || "local")).digest("hex").slice(0,16);
-  const minute = Math.floor(Date.now()/60000), prior = rateBuckets.get(key);
+  const key = createHash("sha256").update(clientAddress(req)).digest("hex").slice(0,16);
+  const minute = Math.floor(Date.now()/60000);
+  if (minute !== bucketMinute) { rateBuckets.clear(); bucketMinute = minute; }
+  if (!rateBuckets.has(key) && rateBuckets.size >= 50000) return false;
+  const prior = rateBuckets.get(key);
   const bucket = prior?.minute === minute ? prior : { minute, count:0 }; bucket.count++; rateBuckets.set(key,bucket);
   return bucket.count <= config.rateLimitPerMinute;
 }

@@ -7,6 +7,7 @@ export const config = Object.freeze({
   dataDir: resolve(process.env.DATA_DIR || "runtime/data"),
   mediaDir: resolve(process.env.MEDIA_DIR || "runtime/media"),
   maxBodyBytes: 16 * 1024,
+  trustProxy: ["1","true","yes"].includes(String(process.env.TRUST_PROXY || "").toLowerCase()),
   rateLimitPerMinute: Number(process.env.RATE_LIMIT_PER_MINUTE || 30)
 });
 

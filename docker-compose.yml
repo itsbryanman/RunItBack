@@ -6,6 +6,7 @@ services:
       PORT: 8788
       BASE_PATH: ${BASE_PATH:-/RunItBack/}
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost:8788}
+      TRUST_PROXY: ${TRUST_PROXY:-1}
       DATA_DIR: /app/runtime/data
       MEDIA_DIR: /app/runtime/media
     volumes:
