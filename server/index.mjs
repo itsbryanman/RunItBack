@@ -43,22 +43,29 @@ function rateKeys(address) {
 }
 
 // New stored submissions per minute: per client, per IPv6 /48, and for the whole service.
-// Limits are checked before any work but charged only when a new reply is stored, so rejected
-// or duplicate requests cost nothing. Only charged clients get buckets, so the global ceiling
-// also bounds the bucket table and the media queue.
+// A slot is reserved synchronously before any await, so concurrent requests cannot all pass the
+// check, and refunded if the request stores nothing (invalid or duplicate). Buckets exist only for
+// reserved slots, so the global ceiling also bounds the bucket table and the media queue.
 let bucketMinute = 0, globalCount = 0;
-function rateCheck(req) {
+function rollMinute() {
   const minute = Math.floor(Date.now()/60000);
   if (minute !== bucketMinute) { rateBuckets.clear(); bucketMinute = minute; globalCount = 0; }
+  return minute;
+}
+function rateReserve(req) {
+  const minute = rollMinute();
   const keys = rateKeys(clientAddress(req)).map((value,i)=>createHash("sha256").update(value).digest("hex").slice(0,16)+(i?":48":""));
   const limits = keys.map((key,i)=>i ? config.rateLimitPerMinute*4 : config.rateLimitPerMinute);
   if (globalCount >= config.globalRateLimitPerMinute) return null;
   if (keys.some((key,i)=>(rateBuckets.get(key)||0) >= limits[i])) return null;
-  return keys;
-}
-function rateCharge(keys) {
   for (const key of keys) rateBuckets.set(key,(rateBuckets.get(key)||0)+1);
   globalCount++;
+  return { keys, minute };
+}
+function rateRefund(slot) {
+  if (rollMinute() !== slot.minute) return;
+  for (const key of slot.keys) { const next=(rateBuckets.get(key)||1)-1; next>0 ? rateBuckets.set(key,next) : rateBuckets.delete(key); }
+  globalCount = Math.max(0, globalCount-1);
 }
 
 async function bodyJson(req) {
@@ -71,7 +78,7 @@ function validateAttempt(payload) {
   if (!payload || typeof payload!=="object") throw Object.assign(new Error("Attempt body required"),{status:400});
   if (payload.simulationVersion!==SIM_VERSION || payload.challengeVersion!==CHALLENGE_VERSION) throw Object.assign(new Error("This replay version is not supported"),{status:409});
   if (!Number.isInteger(payload.takeoverTick) || payload.takeoverTick<0 || payload.takeoverTick>=IMPACT_TICK) throw Object.assign(new Error("Invalid takeover frame"),{status:422});
-  const inputs=decodeRle(payload.inputs, IMPACT_TICK-payload.takeoverTick);
+  let inputs; try { inputs=decodeRle(payload.inputs, IMPACT_TICK-payload.takeoverTick); } catch (error) { throw Object.assign(new Error(error.message),{status:422}); }
   if (!inputs.length) throw Object.assign(new Error("Input log is empty"),{status:422});
   const parentId = typeof payload.parentId==="string" && payload.parentId.length<80 ? payload.parentId : "original";
   if (parentId!=="original" && !statements.getRun.get(parentId)) throw Object.assign(new Error("Parent reply not found"),{status:422});
@@ -79,21 +86,26 @@ function validateAttempt(payload) {
 }
 
 async function submit(req,res) {
-  const rateKeysForClient=rateCheck(req);
-  if (!rateKeysForClient) return json(res,429,{error:"Too many replies. Try again in a minute."},{"retry-after":"60"});
-  const payload=await bodyJson(req), {inputs,parentId}=validateAttempt(payload);
-  const normalized={challengeVersion:CHALLENGE_VERSION,simulationVersion:SIM_VERSION,takeoverTick:payload.takeoverTick,inputs};
-  const contentHash=createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
-  const simulation=simulateAttempt(payload.takeoverTick,inputs), terminal=simulation.states.at(-1), id=createHash("sha256").update(contentHash).digest("base64url").slice(0,14);
-  const createdAt=new Date().toISOString();
-  const result=transaction(()=>{
-    const inserted=statements.insertRun.run(id,contentHash,parentId,CHALLENGE_VERSION,SIM_VERSION,payload.takeoverTick,JSON.stringify(payload.inputs),simulation.outcome.caught?1:0,simulation.outcome.reason,simulation.firstEffectiveTick,simulation.scoreTicks,simulation.terminalTick,terminal.x,terminal.vx,createdAt);
-    const stored=statements.getByHash.get(contentHash); statements.insertJob.run(stored.id); return {run:rowToRun(stored),created:inserted.changes===1};
-  });
-  if(result.created) rateCharge(rateKeysForClient);
-  const run=result.run;
-  return json(res,201,{run,url:`${config.basePath}r/${run.id}`});
+  const slot=rateReserve(req);
+  if (!slot) return json(res,429,{error:"Too many replies. Try again in a minute."},{"retry-after":"60"});
+  let created=false;
+  try {
+    const payload=await bodyJson(req), {inputs,parentId}=validateAttempt(payload);
+    const normalized={challengeVersion:CHALLENGE_VERSION,simulationVersion:SIM_VERSION,takeoverTick:payload.takeoverTick,inputs};
+    const contentHash=createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
+    const existing=statements.getByHash.get(contentHash);
+    if (existing) { const run=rowToRun(existing); return json(res,201,{run,url:`${config.basePath}r/${run.id}`}); }
+    const simulation=simulateAttempt(payload.takeoverTick,inputs), terminal=simulation.states.at(-1), id=createHash("sha256").update(contentHash).digest("base64url").slice(0,14);
+    const createdAt=new Date().toISOString();
+    const result=transaction(()=>{
+      const inserted=statements.insertRun.run(id,contentHash,parentId,CHALLENGE_VERSION,SIM_VERSION,payload.takeoverTick,JSON.stringify(payload.inputs),simulation.outcome.caught?1:0,simulation.outcome.reason,simulation.firstEffectiveTick,simulation.scoreTicks,simulation.terminalTick,terminal.x,terminal.vx,createdAt);
+      const stored=statements.getByHash.get(contentHash); statements.insertJob.run(stored.id); return {run:rowToRun(stored),created:inserted.changes===1};
+    });
+    created=result.created;
+    return json(res,201,{run:result.run,url:`${config.basePath}r/${result.run.id}`});
+  } finally { if (!created) rateRefund(slot); }
 }
+
 
 function mediaInfo(id) {
   const row=statements.getRun.get(id); if(!row) return null;
