@@ -1,3 +1,4 @@
+import { isIP } from "node:net";
 import { createServer } from "node:http";
 import { createReadStream, existsSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
@@ -19,18 +20,31 @@ function cleanPath(path) { return path.replace(/\/+$/, "") || "/"; }
 function localPath(url) { const pathname = new URL(url, "http://local").pathname; return pathname.startsWith(config.basePath) ? `/${pathname.slice(config.basePath.length)}` : null; }
 function absolute(path) { return `${config.publicOrigin}${config.basePath}${path.replace(/^\//,"")}`; }
 
-// Only trust X-Forwarded-For behind a configured proxy, and then only the last hop it appended.
+const proxyAddress = /^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|::1$|f[cd][0-9a-f]{2}:)/i;
+function unmap(address) { return String(address||"").replace(/^::ffff:/i,""); }
+
+// Trust X-Forwarded-For only on connections from a local or private proxy, and only the hop it appended.
 function clientAddress(req) {
-  if (config.trustProxy) { const hops=String(req.headers["x-forwarded-for"]||"").split(",").map(v=>v.trim()).filter(Boolean); if (hops.length) return hops.at(-1); }
-  return req.socket.remoteAddress || "local";
+  const peer = unmap(req.socket.remoteAddress);
+  if (config.trustProxy && proxyAddress.test(peer)) { const hop=unmap(String(req.headers["x-forwarded-for"]||"").split(",").at(-1).trim()); if (isIP(hop)) return hop; }
+  return peer || "local";
+}
+
+// One IPv6 holder controls a whole /64, so treat it as one client.
+function rateKey(address) {
+  if (isIP(address)!==6) return address;
+  const [head,tail=""] = address.split("::"), left=head?head.split(":"):[], right=tail?tail.split(":"):[];
+  const groups=[...left,...Array(Math.max(0,8-left.length-right.length)).fill("0"),...right];
+  return `${groups.slice(0,4).map(g=>parseInt(g||"0",16).toString(16)).join(":")}::/64`;
 }
 
 let bucketMinute = 0;
 function rateAllowed(req) {
-  const key = createHash("sha256").update(clientAddress(req)).digest("hex").slice(0,16);
+  const key = createHash("sha256").update(rateKey(clientAddress(req))).digest("hex").slice(0,16);
   const minute = Math.floor(Date.now()/60000);
   if (minute !== bucketMinute) { rateBuckets.clear(); bucketMinute = minute; }
-  if (!rateBuckets.has(key) && rateBuckets.size >= 50000) return false;
+  // When full, drop the oldest entry rather than refusing every new client.
+  if (!rateBuckets.has(key) && rateBuckets.size >= 50000) rateBuckets.delete(rateBuckets.keys().next().value);
   const prior = rateBuckets.get(key);
   const bucket = prior?.minute === minute ? prior : { minute, count:0 }; bucket.count++; rateBuckets.set(key,bucket);
   return bucket.count <= config.rateLimitPerMinute;

@@ -49,7 +49,7 @@ docker compose up --build   # production API and media worker
 | `DATA_DIR` | `runtime/data` | SQLite storage |
 | `MEDIA_DIR` | `runtime/media` | Posters and clips |
 | `RATE_LIMIT_PER_MINUTE` | `30` | Anonymous submission limit per hashed network address |
-| `TRUST_PROXY` | off (`1` in Compose) | Use the last `X-Forwarded-For` hop as the client address. Enable only when the service is reachable solely through your reverse proxy, as the Compose file does by binding to `127.0.0.1` |
+| `TRUST_PROXY` | off (`1` in Compose) | Use the last `X-Forwarded-For` hop as the client address, only for connections from a loopback or private address. IPv6 clients are limited per /64. Enable only when the service is reachable solely through your reverse proxy, as the Compose file does by binding to `127.0.0.1` |
 
 `deploy/apache-location.conf` contains a prefix-scoped reverse-proxy example. Deep replay URLs, assets, API routes, media, and crawler metadata all stay under the configured base path.
 
