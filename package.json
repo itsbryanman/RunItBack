@@ -1,0 +1,16 @@
+{
+  "name": "run-it-back",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": "22.23.x" },
+  "scripts": {
+    "dev": "node server/dev.mjs",
+    "start": "node server/index.mjs",
+    "worker": "node server/worker.mjs",
+    "test": "node --test --test-concurrency=1 tests/*.test.mjs",
+    "build": "node scripts/build.mjs",
+    "demo": "node scripts/create-demo.mjs",
+    "backup": "node scripts/backup.mjs"
+  }
+}

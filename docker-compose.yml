@@ -1,0 +1,38 @@
+services:
+  api:
+    build: .
+    restart: unless-stopped
+    environment:
+      PORT: 8788
+      BASE_PATH: ${BASE_PATH:-/RunItBack/}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost:8788}
+      DATA_DIR: /app/runtime/data
+      MEDIA_DIR: /app/runtime/media
+    volumes:
+      - runitback-data:/app/runtime/data
+      - runitback-media:/app/runtime/media
+    ports:
+      - "127.0.0.1:${RUN_IT_BACK_PORT:-8788}:8788"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8788/RunItBack/health').then(r=>{if(!r.ok)process.exit(1)})"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+  worker:
+    build: .
+    restart: unless-stopped
+    command: ["node","server/worker.mjs"]
+    environment:
+      BASE_PATH: ${BASE_PATH:-/RunItBack/}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost:8788}
+      DATA_DIR: /app/runtime/data
+      MEDIA_DIR: /app/runtime/media
+    volumes:
+      - runitback-data:/app/runtime/data
+      - runitback-media:/app/runtime/media
+    depends_on:
+      api:
+        condition: service_healthy
+volumes:
+  runitback-data:
+  runitback-media:
