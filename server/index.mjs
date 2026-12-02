@@ -42,19 +42,23 @@ function rateKeys(address) {
   return [`${groups.slice(0,4).join(":")}::/64`, `${groups.slice(0,3).join(":")}::/48`];
 }
 
-// Accepted submissions per minute: per client, per IPv6 /48, and for the whole service.
-// The global ceiling also bounds the bucket table and the media queue, so nothing is ever evicted.
+// New stored submissions per minute: per client, per IPv6 /48, and for the whole service.
+// Limits are checked before any work but charged only when a new reply is stored, so rejected
+// or duplicate requests cost nothing. Only charged clients get buckets, so the global ceiling
+// also bounds the bucket table and the media queue.
 let bucketMinute = 0, globalCount = 0;
-function rateAllowed(req) {
+function rateCheck(req) {
   const minute = Math.floor(Date.now()/60000);
   if (minute !== bucketMinute) { rateBuckets.clear(); bucketMinute = minute; globalCount = 0; }
   const keys = rateKeys(clientAddress(req)).map((value,i)=>createHash("sha256").update(value).digest("hex").slice(0,16)+(i?":48":""));
   const limits = keys.map((key,i)=>i ? config.rateLimitPerMinute*4 : config.rateLimitPerMinute);
-  if (globalCount >= config.globalRateLimitPerMinute) return false;
-  if (keys.some((key,i)=>(rateBuckets.get(key)||0) >= limits[i])) return false;
+  if (globalCount >= config.globalRateLimitPerMinute) return null;
+  if (keys.some((key,i)=>(rateBuckets.get(key)||0) >= limits[i])) return null;
+  return keys;
+}
+function rateCharge(keys) {
   for (const key of keys) rateBuckets.set(key,(rateBuckets.get(key)||0)+1);
   globalCount++;
-  return true;
 }
 
 async function bodyJson(req) {
@@ -75,16 +79,19 @@ function validateAttempt(payload) {
 }
 
 async function submit(req,res) {
-  if (!rateAllowed(req)) return json(res,429,{error:"Too many replies. Try again in a minute."},{"retry-after":"60"});
+  const rateKeysForClient=rateCheck(req);
+  if (!rateKeysForClient) return json(res,429,{error:"Too many replies. Try again in a minute."},{"retry-after":"60"});
   const payload=await bodyJson(req), {inputs,parentId}=validateAttempt(payload);
   const normalized={challengeVersion:CHALLENGE_VERSION,simulationVersion:SIM_VERSION,takeoverTick:payload.takeoverTick,inputs};
   const contentHash=createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
   const simulation=simulateAttempt(payload.takeoverTick,inputs), terminal=simulation.states.at(-1), id=createHash("sha256").update(contentHash).digest("base64url").slice(0,14);
   const createdAt=new Date().toISOString();
-  const run=transaction(()=>{
-    statements.insertRun.run(id,contentHash,parentId,CHALLENGE_VERSION,SIM_VERSION,payload.takeoverTick,JSON.stringify(payload.inputs),simulation.outcome.caught?1:0,simulation.outcome.reason,simulation.firstEffectiveTick,simulation.scoreTicks,simulation.terminalTick,terminal.x,terminal.vx,createdAt);
-    const stored=statements.getByHash.get(contentHash); statements.insertJob.run(stored.id); return rowToRun(stored);
+  const result=transaction(()=>{
+    const inserted=statements.insertRun.run(id,contentHash,parentId,CHALLENGE_VERSION,SIM_VERSION,payload.takeoverTick,JSON.stringify(payload.inputs),simulation.outcome.caught?1:0,simulation.outcome.reason,simulation.firstEffectiveTick,simulation.scoreTicks,simulation.terminalTick,terminal.x,terminal.vx,createdAt);
+    const stored=statements.getByHash.get(contentHash); statements.insertJob.run(stored.id); return {run:rowToRun(stored),created:inserted.changes===1};
   });
+  if(result.created) rateCharge(rateKeysForClient);
+  const run=result.run;
   return json(res,201,{run,url:`${config.basePath}r/${run.id}`});
 }
 
