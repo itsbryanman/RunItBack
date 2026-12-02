@@ -43,21 +43,24 @@ function rateKeys(address) {
 }
 
 // New stored submissions per minute: per client, per IPv6 /48, and for the whole service.
-// A slot is reserved synchronously before any await, so concurrent requests cannot all pass the
-// check, and refunded if the request stores nothing (invalid or duplicate). Buckets exist only for
-// reserved slots, so the global ceiling also bounds the bucket table and the media queue.
+// The body is read first under a deadline; reserve, validate, insert and refund then run in one
+// synchronous block, so no slot is held across an await and concurrent requests cannot race.
+// Buckets exist only for reserved slots, so the global ceiling bounds the table and media queue.
 let bucketMinute = 0, globalCount = 0;
 function rollMinute() {
   const minute = Math.floor(Date.now()/60000);
   if (minute !== bucketMinute) { rateBuckets.clear(); bucketMinute = minute; globalCount = 0; }
   return minute;
 }
-function rateReserve(req) {
-  const minute = rollMinute();
+function rateLimited(req) {
+  rollMinute();
   const keys = rateKeys(clientAddress(req)).map((value,i)=>createHash("sha256").update(value).digest("hex").slice(0,16)+(i?":48":""));
   const limits = keys.map((key,i)=>i ? config.rateLimitPerMinute*4 : config.rateLimitPerMinute);
-  if (globalCount >= config.globalRateLimitPerMinute) return null;
-  if (keys.some((key,i)=>(rateBuckets.get(key)||0) >= limits[i])) return null;
+  return { keys, full: globalCount >= config.globalRateLimitPerMinute || keys.some((key,i)=>(rateBuckets.get(key)||0) >= limits[i]) };
+}
+function rateReserve(req) {
+  const minute = rollMinute(), { keys, full } = rateLimited(req);
+  if (full) return null;
   for (const key of keys) rateBuckets.set(key,(rateBuckets.get(key)||0)+1);
   globalCount++;
   return { keys, minute };
@@ -70,7 +73,10 @@ function rateRefund(slot) {
 
 async function bodyJson(req) {
   let size=0, chunks=[];
+  const deadline=setTimeout(()=>req.destroy(Object.assign(new Error("Upload timed out"),{status:408})),config.bodyTimeoutMs);
+  try {
   for await (const chunk of req) { size += chunk.length; if (size>config.maxBodyBytes) throw Object.assign(new Error("Attempt is too large"),{status:413}); chunks.push(chunk); }
+  } catch (error) { throw error.status ? error : Object.assign(new Error("Upload interrupted"),{status:400}); } finally { clearTimeout(deadline); }
   try { return JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { throw Object.assign(new Error("Malformed JSON"),{status:400}); }
 }
 
@@ -85,12 +91,17 @@ function validateAttempt(payload) {
   return { inputs,parentId };
 }
 
+function tooMany(res) { return json(res,429,{error:"Too many replies. Try again in a minute."},{"retry-after":"60"}); }
+
 async function submit(req,res) {
+  if (rateLimited(req).full) return tooMany(res);
+  const payload=await bodyJson(req);
+  // Everything below is synchronous: the slot cannot be raced or held by a stalled request.
   const slot=rateReserve(req);
-  if (!slot) return json(res,429,{error:"Too many replies. Try again in a minute."},{"retry-after":"60"});
+  if (!slot) return tooMany(res);
   let created=false;
   try {
-    const payload=await bodyJson(req), {inputs,parentId}=validateAttempt(payload);
+    const {inputs,parentId}=validateAttempt(payload);
     const normalized={challengeVersion:CHALLENGE_VERSION,simulationVersion:SIM_VERSION,takeoverTick:payload.takeoverTick,inputs};
     const contentHash=createHash("sha256").update(JSON.stringify(normalized)).digest("hex");
     const existing=statements.getByHash.get(contentHash);
@@ -147,4 +158,5 @@ export const server=createServer(async(req,res)=>{
   }catch(error){console.error(JSON.stringify({level:"error",message:error.message,path:req.url}));return json(res,error.status||500,{error:error.status?error.message:"Internal server error"});}
 });
 
+server.headersTimeout=10000; server.requestTimeout=15000;
 if(process.argv[1]===fileURLToPath(import.meta.url)) server.listen(config.port,"0.0.0.0",()=>console.log(`Run It Back listening on http://0.0.0.0:${config.port}${config.basePath}`));
