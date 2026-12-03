@@ -133,10 +133,12 @@ function renderPage(run=null) {
   return indexTemplate.replaceAll("__BASE_PATH__",config.basePath).replace("<title>Run It Back — Playable replies</title>",`<title>${title}</title>`).replace("</head>",`<link rel="canonical" href="${canonical}"><meta property="og:title" content="${title}"><meta property="og:description" content="${description}"><meta property="og:type" content="website"><meta property="og:url" content="${canonical}"><meta property="og:image" content="${poster}"><meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="${title}"><meta name="twitter:description" content="${description}"><meta name="twitter:image" content="${poster}"></head>`);
 }
 
-async function serveFile(res,baseDir,relativePath) {
+// App code and the shared engine are not versioned in their URLs, so browsers must revalidate them;
+// otherwise a phone could run a stale engine against a newer server for up to an hour after a deploy.
+async function serveFile(res,baseDir,relativePath,cacheControl="no-cache") {
   const base=resolve(baseDir),target=resolve(base,`.${normalize(`/${relativePath}`)}`); if(!target.startsWith(`${base}/`)||!existsSync(target)) return false;
   const info=await stat(target); if(!info.isFile()) return false;
-  res.writeHead(200,{"content-type":mime[extname(target)]||"application/octet-stream","content-length":info.size,"cache-control":extname(target)===".html"?"no-store":"public, max-age=3600"}); createReadStream(target).pipe(res); return true;
+  res.writeHead(200,{"content-type":mime[extname(target)]||"application/octet-stream","content-length":info.size,"cache-control":cacheControl}); createReadStream(target).pipe(res); return true;
 }
 
 export const server=createServer(async(req,res)=>{
@@ -149,11 +151,11 @@ export const server=createServer(async(req,res)=>{
     if(req.method==="GET"&&route==="/api/leaderboard") { const limit=Math.max(1,Math.min(50,Number(url.searchParams.get("limit"))||20)),offset=Math.max(0,Number(url.searchParams.get("offset"))||0); return json(res,200,{runs:statements.board.all(limit,offset).map(rowToRun),limit,offset}); }
     const media=route.match(/^\/api\/replays\/([A-Za-z0-9_-]+)\/media$/); if(req.method==="GET"&&media){const info=mediaInfo(media[1]);return info?json(res,200,info):json(res,404,{error:"Replay not found"});}
     const replay=route.match(/^\/api\/replays\/([A-Za-z0-9_-]+)$/); if(req.method==="GET"&&replay){const run=rowToRun(statements.getRun.get(replay[1]));return run?json(res,200,{...run,media:mediaInfo(run.id)}):json(res,404,{error:"Replay not found"});}
-    const page=route.match(/^\/r\/([A-Za-z0-9_-]+)$/); if(req.method==="GET"&&page){const run=rowToRun(statements.getRun.get(page[1]));if(!run)return json(res,404,{error:"Replay not found"});res.writeHead(200,{"content-type":mime[".html"],"cache-control":"no-store"});return res.end(renderPage(run));}
+    const page=route.match(/^\/r\/([A-Za-z0-9_-]+)$/); if(req.method==="GET"&&page){const run=rowToRun(statements.getRun.get(page[1]));res.writeHead(run?200:404,{"content-type":mime[".html"],"cache-control":"no-store"});return res.end(renderPage(run));}
     if(req.method==="GET"&&(route==="/"||route==="/p/original")){res.writeHead(200,{"content-type":mime[".html"],"cache-control":"no-store"});return res.end(renderPage());}
     if(req.method==="GET"&&route.startsWith("/assets/")) if(await serveFile(res,publicDir,route))return;
     if(req.method==="GET"&&route.startsWith("/shared/")) if(await serveFile(res,join(root,"shared"),route.slice(8)))return;
-    if(req.method==="GET"&&route.startsWith("/media/")) if(await serveFile(res,config.mediaDir,route.slice(7)))return;
+    if(req.method==="GET"&&route.startsWith("/media/")) if(await serveFile(res,config.mediaDir,route.slice(7),"public, max-age=3600"))return;
     return json(res,404,{error:"Not found"});
   }catch(error){console.error(JSON.stringify({level:"error",message:error.message,path:req.url}));return json(res,error.status||500,{error:error.status?error.message:"Internal server error"});}
 });

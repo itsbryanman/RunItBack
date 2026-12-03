@@ -15,7 +15,6 @@
   <header class="topbar">
     <a class="back" href="__BASE_PATH__" aria-label="Back to thread">‹</a>
     <div><strong>Post</strong><span>Playable reply concept</span></div>
-    <button id="mute" class="icon-button" type="button" aria-pressed="true" aria-label="Sound muted">Muted</button>
   </header>
 
   <main id="post" class="thread-shell">
@@ -34,6 +33,7 @@
         <button id="pause" class="pause-button" type="button" aria-label="Pause animation">Pause</button>
         <div id="ready-cue" class="ready-cue" hidden>Ready</div>
         <div id="verdict" class="verdict" hidden></div>
+        <button id="watch-again" class="watch-again" type="button" hidden>Watch again</button>
       </section>
 
       <section id="rewind-panel" class="rewind-panel" hidden aria-labelledby="rewind-title">
@@ -79,7 +79,7 @@
       </section>
 
       <div class="post-actions" aria-label="Post actions">
-        <button type="button" aria-label="Reply">Reply</button><button type="button" aria-label="Repost">Repost</button><button type="button" aria-label="Like">Like</button><button id="share-original" type="button" aria-label="Share post">Share</button>
+        <button id="reply-original" type="button">Reply</button><button id="share-original" type="button">Share</button>
       </div>
       <button id="take-over" class="take-over" type="button"><span aria-hidden="true">↶</span> Take over</button>
     </article>
@@ -104,7 +104,7 @@
   <template id="reply-template">
     <article class="post reply-post">
       <div class="thread-line" aria-hidden="true"></div>
-      <header class="post-head"><div class="avatar small" aria-hidden="true">R</div><div><strong>Run <span data-run-name></span></strong><span>@player · just now</span></div></header>
+      <header class="post-head"><div class="avatar small" aria-hidden="true">R</div><div><strong>Run <span data-run-name></span></strong><span>@player · <time data-time></time></span></div></header>
       <p class="reply-context">Replying to <a data-parent-link></a></p>
       <p class="post-copy" data-outcome></p>
       <a class="reply-preview" data-replay-link><canvas width="560" height="320"></canvas><span data-takeover-label></span></a>

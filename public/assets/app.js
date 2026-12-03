@@ -12,8 +12,8 @@ const ui = {
   result: $("#result"), resultTitle: $("#result-title"), resultDetail: $("#result-detail"), originalResult: $("#original-result"), attemptResult: $("#attempt-result"),
   publish: $("#publish-reply"), retryLater: $("#retry-later"), rewindAgain: $("#rewind-again"), submitStatus: $("#submit-status"), verdict: $("#verdict"),
   ready: $("#ready-cue"), pause: $("#pause"), resumeOverlay: $("#resume-overlay"), resume: $("#resume"), sceneMode: $("#scene-mode"), timeChip: $("#time-chip"),
-  replyList: $("#reply-list"), replyCount: $("#reply-count"), emptyThread: $("#empty-thread"), leaderboard: $("#leaderboard-list"), announcer: $("#announcer"), mute: $("#mute"),
-  mediaPanel: $("#media-panel"), mediaStatus: $("#media-status"), downloadClip: $("#download-clip"), sharePublished: $("#share-published"), toast: $("#toast")
+  replyList: $("#reply-list"), replyCount: $("#reply-count"), emptyThread: $("#empty-thread"), leaderboard: $("#leaderboard-list"), announcer: $("#announcer"),
+  mediaPanel: $("#media-panel"), mediaStatus: $("#media-status"), downloadClip: $("#download-clip"), sharePublished: $("#share-published"), toast: $("#toast"), watchAgain: $("#watch-again")
 };
 
 let displayState = canonicalStateAt(270);
@@ -31,6 +31,7 @@ let linkedRun = null;
 let publishedRun = null;
 let mediaPoll = 0;
 let toastTimer = 0;
+let replay = null;
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 function logicalInput() {
@@ -46,36 +47,47 @@ function renderMain() {
 
 function animationFrame(now) {
   const elapsed = Math.min(100, now - lastFrame); lastFrame = now;
-  if (!paused && (mode === "original" || mode === "attempt")) {
+  const running = !paused && (mode === "original" || mode === "attempt" || mode === "replay");
+  if (running) {
     accumulator += elapsed;
-    while (accumulator >= 1000 / TICK_RATE) {
+    // A slow frame can owe several ticks; stop as soon as a run ends so leftover ticks
+    // are not applied to whatever mode the ending switched to.
+    while (accumulator >= 1000 / TICK_RATE && !paused) {
       accumulator -= 1000 / TICK_RATE;
       if (mode === "original") {
         displayState = step(displayState, INPUT.NEUTRAL);
         if (displayState.terminal) showOriginalMiss();
-      } else {
+      } else if (mode === "replay") {
+        replay.index = Math.min(replay.states.length - 1, replay.index + 1);
+        displayState = replay.states[replay.index];
+        if (replay.index === replay.takeoverIndex) ui.sceneMode.textContent = `Run ${replay.label} takes over`;
+        if (displayState.terminal) finishReplay();
+      } else if (mode === "attempt") {
         const input = logicalInput();
         attemptInputs.push(input);
         displayState = step(displayState, input);
         if (displayState.terminal) finishAttempt();
+      } else {
+        accumulator = 0;
       }
     }
   }
-  renderMain();
+  // Draw only while time is moving; a still scene was already drawn when it last changed.
+  if (running) renderMain();
   requestAnimationFrame(animationFrame);
 }
 
 function showOriginalMiss() {
-  mode = "ended";
+  mode = "ended"; ui.pause.hidden = true;
   ui.verdict.hidden = false;
-  ui.verdict.innerHTML = `Missed right<small>Drag back and change the ending.</small>`;
+  ui.verdict.innerHTML = `Missed right<small>Take over and change the ending.</small>`;
   ui.takeOver.hidden = false;
   ui.announcer.textContent = "Original run missed to the right. Take over to change the ending.";
 }
 
 function openRewind(parent = "original", tick = takeoverTick) {
   parentId = parent;
-  mode = "scrub"; paused = true; clearHeld();
+  mode = "scrub"; setPaused(true); clearHeld(); ui.pause.hidden = true;
   ui.verdict.hidden = true; ui.result.hidden = true; ui.steering.hidden = true; ui.rewind.hidden = false;
   resetPublishState();
   ui.takeOver.hidden = true; ui.scrubber.value = String(Math.max(120, Math.min(355, tick)));
@@ -95,19 +107,21 @@ function previewScrub() {
 async function startAttempt() {
   takeoverTick = Number(ui.scrubber.value);
   attemptInputs = [];
-  displayState = canonicalStateAt(takeoverTick);
-  mode = "ready"; paused = true;
+  displayState = canonicalStateAt(takeoverTick); renderMain();
+  mode = "ready"; setPaused(true);
   ui.rewind.hidden = true; ui.steering.hidden = false; ui.ready.hidden = false; ui.ready.textContent = "Ready";
+  // The takeover panel may have been opened from a reply far down the thread; the player has to see the booster to steer it.
+  scene.closest(".game-frame").scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth", block: "start" });
   ui.sceneMode.textContent = parentId === "original" ? "Your run" : "Replying with a new run";
   await new Promise((resolve) => setTimeout(resolve, reducedMotion ? 150 : 650));
   ui.ready.textContent = "Go";
   await new Promise((resolve) => setTimeout(resolve, reducedMotion ? 100 : 240));
-  ui.ready.hidden = true; mode = "attempt"; paused = false; accumulator = 0; lastFrame = performance.now();
+  ui.ready.hidden = true; mode = "attempt"; setPaused(false); ui.pause.hidden = false; accumulator = 0; lastFrame = performance.now();
   ui.left.focus({ preventScroll: true });
 }
 
 function finishAttempt() {
-  mode = "ended"; paused = true; clearHeld(); ui.steering.hidden = true;
+  mode = "ended"; setPaused(true); ui.pause.hidden = true; clearHeld(); ui.steering.hidden = true;
   attempt = simulateAttempt(takeoverTick, attemptInputs);
   const caught = attempt.outcome.caught;
   ui.verdict.hidden = false;
@@ -135,28 +149,35 @@ for (const direction of ["left", "right"]) {
   const button = ui[direction];
   button.addEventListener("pointerdown", (event) => { event.preventDefault(); button.setPointerCapture(event.pointerId); setHeld(direction, true); });
   for (const type of ["pointerup", "pointercancel", "lostpointercapture", "pointerleave"]) button.addEventListener(type, () => setHeld(direction, false));
+  // Holding still for half a second is a long-press on Android; left alone, it swallows the release and the button sticks.
+  button.addEventListener("contextmenu", (event) => event.preventDefault());
 }
 addEventListener("keydown", (event) => {
-  if (event.repeat && !["ArrowLeft", "ArrowRight", "a", "d", "A", "D"].includes(event.key)) return;
-  if (["ArrowLeft", "a", "A"].includes(event.key)) { event.preventDefault(); setHeld("left", true); }
-  if (["ArrowRight", "d", "D"].includes(event.key)) { event.preventDefault(); setHeld("right", true); }
-  if (event.key === " " && ["attempt", "original"].includes(mode)) { event.preventDefault(); togglePause(); }
+  const steering = mode === "attempt" || mode === "ready";
+  if (steering && ["ArrowLeft", "a", "A"].includes(event.key)) { event.preventDefault(); setHeld("left", true); }
+  if (steering && ["ArrowRight", "d", "D"].includes(event.key)) { event.preventDefault(); setHeld("right", true); }
+  if (event.key === " " && !event.repeat && ["attempt", "original", "replay"].includes(mode)) { event.preventDefault(); togglePause(); }
 });
 addEventListener("keyup", (event) => {
   if (["ArrowLeft", "a", "A"].includes(event.key)) setHeld("left", false);
   if (["ArrowRight", "d", "D"].includes(event.key)) setHeld("right", false);
 });
 
+function setPaused(value) {
+  paused = value; ui.pause.textContent = paused ? "Play" : "Pause"; ui.pause.setAttribute("aria-label", paused ? "Resume animation" : "Pause animation");
+}
 function togglePause() {
-  paused = !paused; clearHeld(); ui.pause.textContent = paused ? "Play" : "Pause"; ui.pause.setAttribute("aria-label", paused ? "Resume animation" : "Pause animation");
+  if (!["original", "attempt", "replay"].includes(mode)) return;
+  clearHeld(); setPaused(!paused);
 }
 ui.pause.addEventListener("click", togglePause);
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden && mode === "attempt") { paused = true; clearHeld(); ui.resumeOverlay.hidden = false; }
+  if (document.hidden && mode === "attempt") { setPaused(true); clearHeld(); ui.resumeOverlay.hidden = false; }
 });
-ui.resume.addEventListener("click", () => { ui.resumeOverlay.hidden = true; paused = false; lastFrame = performance.now(); });
+ui.resume.addEventListener("click", () => { ui.resumeOverlay.hidden = true; setPaused(false); lastFrame = performance.now(); });
 
-ui.takeOver.addEventListener("click", () => linkedRun ? openRewind(linkedRun.id, takeoverTick) : openRewind("original"));
+const replyToShownRun = () => linkedRun ? openRewind(linkedRun.id, takeoverTick) : openRewind("original");
+ui.takeOver.addEventListener("click", replyToShownRun);
 ui.composer.addEventListener("click", () => openRewind("original"));
 ui.scrubber.addEventListener("input", previewScrub);
 ui.frameBack.addEventListener("click", () => { ui.scrubber.value = String(Math.max(Number(ui.scrubber.min), Number(ui.scrubber.value) - 1)); previewScrub(); });
@@ -164,7 +185,6 @@ ui.frameForward.addEventListener("click", () => { ui.scrubber.value = String(Mat
 ui.start.addEventListener("click", startAttempt);
 ui.rewindAgain.addEventListener("click", () => openRewind(parentId, takeoverTick));
 ui.retryLater.addEventListener("click", () => openRewind(parentId, Math.min(355, takeoverTick + 1)));
-ui.mute.addEventListener("click", () => { ui.mute.setAttribute("aria-pressed", "true"); ui.mute.textContent = "Muted"; });
 
 ui.publish.addEventListener("click", async () => {
   if (!attempt) return;
@@ -236,9 +256,17 @@ function runStates(run) {
   return simulateAttempt(run.takeoverTick, inputs);
 }
 
+const relativeTime = new Intl.RelativeTimeFormat("en", { numeric: "auto", style: "short" });
+function timeAgo(iso) {
+  const seconds = Math.round((Date.parse(iso) - Date.now()) / 1000);
+  for (const [unit, size] of [["day", 86400], ["hour", 3600], ["minute", 60]]) if (Math.abs(seconds) >= size) return relativeTime.format(Math.round(seconds / size), unit);
+  return "just now";
+}
+
 function renderRun(run) {
   const template = $("#reply-template").content.cloneNode(true);
   const article = template.querySelector("article"); article.dataset.runId = run.id;
+  const time = template.querySelector("[data-time]"); time.dateTime = run.createdAt; time.textContent = timeAgo(run.createdAt); time.title = new Date(run.createdAt).toLocaleString();
   template.querySelector("[data-run-name]").textContent = run.id.slice(0, 6).toUpperCase();
   const parent = template.querySelector("[data-parent-link]"); parent.textContent = run.parentId === "original" ? "the original post" : `run ${run.parentId.slice(0, 6).toUpperCase()}`; parent.href = run.parentId === "original" ? `${base}p/original` : `${base}r/${run.parentId}`;
   template.querySelector("[data-outcome]").textContent = run.caught ? "Changed the ending: tower catch." : `Tried a new line: ${reasonLabel(run.reason).toLowerCase()}.`;
@@ -246,7 +274,7 @@ function renderRun(run) {
   const simulation = runStates(run); const canvas = replayLink.querySelector("canvas"); drawScene(canvas.getContext("2d"), simulation.states.at(-1), canvas.width, canvas.height, { reducedMotion: true });
   template.querySelector("[data-takeover-label]").textContent = `Took over ${(IMPACT_TICK - run.takeoverTick) / TICK_RATE < 1 ? "late · " : "· "}frame ${run.takeoverTick}`;
   template.querySelector("[data-score]").textContent = run.caught ? `${formatScore(run.scoreTicks)} left` : reasonLabel(run.reason);
-  template.querySelector("[data-beat]").addEventListener("click", () => openRewind(run.id, Math.min(355, run.firstEffectiveTick + 1 || run.takeoverTick)));
+  template.querySelector("[data-beat]").addEventListener("click", () => openRewind(run.id, Math.min(355, (run.firstEffectiveTick ?? run.takeoverTick) + 1)));
   template.querySelector("[data-share]").addEventListener("click", () => shareRun(run));
   if (run.mediaStatus === "ready") { const link = template.querySelector("[data-download]"); link.href = `${base}media/${run.id}/comparison.mp4`; link.download = clipName(run.id); link.hidden = false; }
   return template;
@@ -301,17 +329,41 @@ async function openLinkedReplay() {
   const match = location.pathname.match(/\/r\/([A-Za-z0-9_-]+)\/?$/);
   if (!match) return;
   try {
-    const response = await fetch(`${base}api/replays/${match[1]}`); if (!response.ok) return;
+    const response = await fetch(`${base}api/replays/${match[1]}`);
+    if (response.status === 404) { history.replaceState({}, "", `${base}p/original`); showToast("That replay link doesn't match any reply. Showing the original post."); return; }
+    if (!response.ok) throw new Error(`Replay request failed (${response.status})`);
     const run = await response.json(); const simulation = runStates(run);
-    displayState = simulation.states.at(-1); mode = "ended"; paused = true;
-    ui.sceneMode.textContent = "Playable reply"; ui.verdict.hidden = false;
-    ui.verdict.innerHTML = run.caught ? `Caught<small>${formatScore(run.scoreTicks)} left · frame ${run.firstEffectiveTick}</small>` : `${reasonLabel(run.reason)}<small>Take over and reply with your own run.</small>`;
     linkedRun = run; parentId = run.id; takeoverTick = Math.min(355, (run.firstEffectiveTick ?? run.takeoverTick) + 1);
     ui.takeOver.innerHTML = `<span aria-hidden="true">↶</span> Reply with a new run`;
-  } catch {}
+    // Play from a moment before the takeover so the change in line is visible.
+    const lead = Math.max(0, run.takeoverTick - 90);
+    const before = Array.from({ length: run.takeoverTick - lead }, (_, index) => canonicalStateAt(lead + index));
+    replay = { run, states: [...before, ...simulation.states], takeoverIndex: before.length, index: 0, label: run.id.slice(0, 6).toUpperCase() };
+    ui.watchAgain.hidden = true;
+    playReplay();
+  } catch { ui.sceneMode.textContent = "Replay unavailable"; }
+}
+
+function playReplay() {
+  if (!replay) return;
+  replay.index = 0; displayState = replay.states[0];
+  mode = "replay"; setPaused(false); ui.pause.hidden = false; accumulator = 0; lastFrame = performance.now();
+  ui.verdict.hidden = true; ui.watchAgain.hidden = true; ui.sceneMode.textContent = "Replaying the original";
+}
+
+function finishReplay() {
+  const { run } = replay;
+  mode = "ended"; ui.pause.hidden = true; ui.watchAgain.hidden = false;
+  ui.sceneMode.textContent = `Run ${replay.label}`; ui.verdict.hidden = false;
+  ui.verdict.innerHTML = run.caught ? `Caught<small>${formatScore(run.scoreTicks)} left · frame ${run.firstEffectiveTick}</small>` : `${reasonLabel(run.reason)}<small>Take over and reply with your own run.</small>`;
+  ui.announcer.textContent = run.caught ? `Run ${replay.label} caught the booster with ${formatScore(run.scoreTicks)} left.` : `Run ${replay.label}: ${reasonLabel(run.reason)}.`;
 }
 
 $("#share-original").addEventListener("click", () => shareRun({ id: "original", caught: false }));
+$("#reply-original").addEventListener("click", replyToShownRun);
+ui.watchAgain.addEventListener("click", playReplay);
+// Publishing pushes the replay URL; going back or forward should show the page that URL describes.
+addEventListener("popstate", () => location.reload());
 ui.sharePublished.addEventListener("click", () => publishedRun && shareRun(publishedRun));
 await loadThread();
 await openLinkedReplay();
